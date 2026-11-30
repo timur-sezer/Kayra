@@ -38,6 +38,7 @@ namespace Settings {
 
         // Mission planning
         float default_altitude_m = 30.0f;  // for new waypoints (relative to home)
+        float takeoff_altitude_m = 10.0f;  // Takeoff command (Connection window)
         bool  first_item_takeoff = true;   // the first waypoint of an empty plan is a takeoff
         float plan_speed_m_s = 10.0f;      // used for the flight time estimate
 

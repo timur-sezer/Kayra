@@ -4,6 +4,7 @@
 #include "Mission_Export.h"
 #include "Node_Editor_View.h"
 #include "Settings.h"
+#include "Sim_Launcher.h"
 #include "Terminal.h"
 #include "Theme.h"
 #include "backend.h"
@@ -301,6 +302,285 @@ namespace MissionPlan {
 
         // ---- Map area ----
 
+        // ---- Flight preview ----
+        //
+        // A "ghost" aircraft flies the plan being edited, entirely inside KAYRA (no vehicle):
+        // the plan is turned into a timeline of straight segments at the planned speed.
+
+        struct PreviewSeg {
+            double lat0, lon0, lat1, lon1;
+            float  alt0, alt1;
+            double t0, dur;       // start time and duration (s)
+            double dist;          // horizontal length (m)
+            int    item;          // plan index being flown to (-1 = none)
+        };
+
+        struct Preview {
+            bool   active = false;
+            bool   playing = false;
+            bool   follow = true;
+            double t = 0.0;
+            int    speed_index = 3;          // into kPreviewSpeeds
+            int    built_rev = -1;
+            std::vector<PreviewSeg> segs;
+            double total_time = 0.0, total_dist = 0.0;
+            // state at t
+            double lat = 0, lon = 0, dist_done = 0;
+            float  alt = 0, heading = 0;
+            int    item = -1;
+        } g_preview;
+
+        constexpr float kPreviewSpeeds[] = {1, 2, 5, 10, 25, 50};
+        constexpr float kPreviewClimb = 3.0f, kPreviewDescent = 1.5f, kPreviewRtlAlt = 30.0f;
+
+        // Where the flight starts: home, else the first positioned item.
+        bool PreviewStart(double& lat, double& lon)
+        {
+            if (HasHome()) { lat = backend::Home_latitude; lon = backend::Home_longitude; return true; }
+            for (const Item& it : g_plan)
+                if (it.positional) { lat = it.latitude_deg; lon = it.longitude_deg; return true; }
+            return false;
+        }
+
+        bool PlanCanPreview()
+        {
+            for (const Item& it : g_plan) if (it.positional) return true;
+            return false;
+        }
+
+        void BuildPreview()
+        {
+            Preview& p = g_preview;
+            p.segs.clear();
+            p.total_time = p.total_dist = 0.0;
+            p.built_rev = g_plan_rev;
+            double lat, lon;
+            if (!PreviewStart(lat, lon)) return;
+            const double home_lat = lat, home_lon = lon;
+            float alt = 0.0f;
+            float speed = std::max(0.5f, Settings::Get().plan_speed_m_s);
+            double t = 0.0;
+
+            auto go = [&](double tlat, double tlon, float talt, int item) {
+                const double d = DistanceM(lat, lon, tlat, tlon);
+                const float dz = talt - alt;
+                const double dur = std::max({d / speed, double(std::fabs(dz)) / (dz >= 0 ? kPreviewClimb : kPreviewDescent), 0.0});
+                if (dur <= 0.0 && d <= 0.0) return;
+                p.segs.push_back({lat, lon, tlat, tlon, alt, talt, t, dur, d, item});
+                t += dur; p.total_dist += d;
+                lat = tlat; lon = tlon; alt = talt;
+            };
+            auto hold = [&](double seconds, int item) {
+                if (seconds <= 0.0) return;
+                p.segs.push_back({lat, lon, lat, lon, alt, alt, t, seconds, 0.0, item});
+                t += seconds;
+            };
+
+            for (int i = 0; i < int(g_plan.size()); ++i) {
+                const Item& it = g_plan[i];
+                switch (it.command) {
+                    case kCmdTakeoff: case 84:
+                        go(lat, lon, it.altitude_m, i);  // climb in place first
+                        if (it.positional) go(it.latitude_deg, it.longitude_deg, it.altitude_m, i);
+                        break;
+                    case kCmdLand: case 85:
+                        if (it.positional) go(it.latitude_deg, it.longitude_deg, alt, i);
+                        go(lat, lon, 0.0f, i);
+                        break;
+                    case kCmdRtl:
+                        go(lat, lon, std::max(alt, kPreviewRtlAlt), i);
+                        go(home_lat, home_lon, std::max(alt, kPreviewRtlAlt), i);
+                        go(lat, lon, 0.0f, i);
+                        break;
+                    case 178:  // DO_CHANGE_SPEED
+                        if (it.param2 > 0.0f) speed = it.param2;
+                        break;
+                    default:
+                        if (it.positional) {
+                            go(it.latitude_deg, it.longitude_deg, it.altitude_m, i);
+                            if (it.command == kCmdWaypoint || it.command == kCmdLoiterTime) hold(it.param1, i);
+                        }
+                        break;
+                }
+            }
+            p.total_time = t;
+        }
+
+        void EvaluatePreview()
+        {
+            Preview& p = g_preview;
+            if (p.segs.empty()) return;
+            p.t = std::clamp(p.t, 0.0, p.total_time);
+            const PreviewSeg* s = &p.segs.back();
+            double done = 0.0;
+            for (const PreviewSeg& seg : p.segs) {
+                if (p.t < seg.t0 + seg.dur) { s = &seg; break; }
+                done += seg.dist;
+            }
+            const double f = s->dur > 0.0 ? std::clamp((p.t - s->t0) / s->dur, 0.0, 1.0) : 1.0;
+            p.lat = s->lat0 + (s->lat1 - s->lat0) * f;
+            p.lon = s->lon0 + (s->lon1 - s->lon0) * f;
+            p.alt = s->alt0 + (s->alt1 - s->alt0) * float(f);
+            p.dist_done = done + s->dist * f;
+            p.item = p.t >= p.total_time ? int(g_plan.size()) : s->item;
+            if (s->dist > 0.5)
+                p.heading = float(BearingDeg(s->lat0, s->lon0, s->lat1, s->lon1));
+        }
+
+        void StartPreview()
+        {
+            g_preview.active = true;
+            g_preview.playing = true;
+            g_preview.t = 0.0;
+            BuildPreview();
+            EvaluatePreview();
+            if (g_preview.follow) g_map->setZoom(std::max(g_map->zoom(), 16.0));
+        }
+
+        void StopPreview()
+        {
+            g_preview.active = false;
+            g_preview.playing = false;
+            g_map->clearGhost();
+        }
+
+        // Advances the preview; called once per frame from Update().
+        void TickPreview()
+        {
+            Preview& p = g_preview;
+            if (!p.active) return;
+            if (!PlanCanPreview()) { StopPreview(); return; }
+            if (p.built_rev != g_plan_rev) BuildPreview();  // the plan was edited: keep going on the new one
+            if (p.playing) {
+                p.t += ImGui::GetIO().DeltaTime * kPreviewSpeeds[p.speed_index];
+                if (p.t >= p.total_time) { p.t = p.total_time; p.playing = false; }
+            }
+            EvaluatePreview();
+            g_map->setGhost(p.lat, p.lon, p.heading);
+            if (p.follow && p.playing) g_map->setCenter(p.lat, p.lon);
+        }
+
+        // Plan index the preview is flying to, or -1 when no preview runs (for the node editor and map).
+        int PreviewItem() { return g_preview.active ? g_preview.item : -1; }
+
+        std::string FormatClock(double s)
+        {
+            char buf[16];
+            const int v = int(s + 0.5);
+            snprintf(buf, sizeof(buf), "%d:%02d", v / 60, v % 60);
+            return buf;
+        }
+
+        // Replaces the map status line while the preview runs.
+        void PreviewBar()
+        {
+            Preview& p = g_preview;
+            if (ImGui::Button(p.playing ? "Pause" : (p.t >= p.total_time ? "Replay" : "Play"), ImVec2(70.0f * Theme::Scale(), 0))) {
+                if (!p.playing && p.t >= p.total_time) p.t = 0.0;
+                p.playing = !p.playing;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Stop")) StopPreview();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70.0f * Theme::Scale());
+            char sp[16];
+            snprintf(sp, sizeof(sp), "%gx", kPreviewSpeeds[p.speed_index]);
+            if (ImGui::BeginCombo("##pspeed", sp)) {
+                for (int i = 0; i < int(IM_ARRAYSIZE(kPreviewSpeeds)); ++i) {
+                    snprintf(sp, sizeof(sp), "%gx", kPreviewSpeeds[i]);
+                    if (ImGui::Selectable(sp, i == p.speed_index)) p.speed_index = i;
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Playback speed");
+            ImGui::SameLine();
+            ImGui::Checkbox("Follow##preview", &p.follow);
+
+            // Timeline (drag to scrub)
+            ImGui::SameLine();
+            const std::string label = FormatClock(p.t) + " / " + FormatClock(p.total_time);
+            ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x * 0.45f));
+            float t = float(p.t);
+            if (ImGui::SliderFloat("##ptime", &t, 0.0f, float(std::max(p.total_time, 0.001)), label.c_str()))
+                p.t = t;
+
+            ImGui::SameLine();
+            if (p.item >= int(g_plan.size()))
+                ImGui::TextColored(kGreen, "Plan complete  \xC2\xB7  %s", FormatDistance(p.total_dist).c_str());
+            else
+                ImGui::TextColored(Theme::P().text, "Item %d  \xC2\xB7  alt %.0f m  \xC2\xB7  %s / %s", p.item + 1, p.alt,
+                                   FormatDistance(p.dist_done).c_str(), FormatDistance(p.total_dist).c_str());
+        }
+
+        // "Simulate" button and menu in the map toolbar.
+        void SimulateMenu()
+        {
+            const bool sim_running = SimLauncher::Running();
+            const bool busy = g_preview.active || sim_running;
+            if (busy) ImGui::PushStyleColor(ImGuiCol_Button, Theme::P().accent);
+            if (ImGui::Button(sim_running ? "Simulating..." : "Simulate"))
+                ImGui::OpenPopup("##simulate");
+            if (busy) ImGui::PopStyleColor();
+
+            if (ImGui::BeginPopup("##simulate")) {
+                const bool can = PlanCanPreview();
+                if (!g_preview.active) {
+                    if (ImGui::MenuItem("Preview flight", nullptr, false, can)) StartPreview();
+                }
+                else if (ImGui::MenuItem("Stop preview")) {
+                    StopPreview();
+                }
+                ImGui::TextDisabled("   A ghost plane flies the plan on the map");
+                ImGui::Separator();
+
+                if (!sim_running) {
+                    const bool other_link = backend::connection_state != backend::ConnectionState::Disconnected
+                                         && backend::connection_state != backend::ConnectionState::Failed;
+                    const bool enabled = can && SimLauncher::Available() && !other_link;
+                    if (ImGui::MenuItem("Fly in kayra-sim", nullptr, false, enabled)) {
+                        StopPreview();
+                        double lat, lon;
+                        if (!PreviewStart(lat, lon)) { lat = g_map->centerLat(); lon = g_map->centerLon(); }
+                        SimLauncher::Start(lat, lon, [] {
+                            g_force_sync = true;  // the uploaded plan becomes the vehicle mission
+                            if (backend::upload_mission(g_plan)) return true;
+                            g_force_sync = false;
+                            return false;
+                        });
+                    }
+                    if (!SimLauncher::Available())
+                        ImGui::TextDisabled("   kayra-sim was not built (needs MAVSDK)");
+                    else if (other_link)
+                        ImGui::TextDisabled("   Disconnect from the current vehicle first");
+                    else
+                        ImGui::TextDisabled("   Starts the simulator, uploads, arms and flies the plan");
+                }
+                else if (ImGui::MenuItem("Stop kayra-sim")) {
+                    SimLauncher::Stop();
+                }
+                if (!can)
+                    ImGui::TextDisabled("Add waypoints to the plan first");
+                ImGui::EndPopup();
+            }
+        }
+
+        // Progress of "Fly in kayra-sim" (shown under the map toolbar while it starts up or fails).
+        void SimStatusLine()
+        {
+            const SimLauncher::Phase ph = SimLauncher::CurrentPhase();
+            if (ph == SimLauncher::Phase::Idle) return;
+            const ImVec4 col = ph == SimLauncher::Phase::Failed ? kRed
+                             : ph == SimLauncher::Phase::Flying ? kGreen : kYellow;
+            ImGui::TextColored(col, "kayra-sim: %s", SimLauncher::Status().c_str());
+            ImGui::SameLine();
+            if (SimLauncher::Running()) {
+                if (ImGui::SmallButton("Stop simulator")) SimLauncher::Stop();
+            }
+            else if (ImGui::SmallButton("Dismiss")) {
+                SimLauncher::Stop();  // also resets the failed state to idle
+            }
+        }
+
         void MapToolbar()
         {
             if (g_edit_mode) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
@@ -324,6 +604,8 @@ namespace MissionPlan {
             ImGui::SameLine();
             if (ImGui::Button("Clear trail"))
                 g_map->clearTrail();
+            ImGui::SameLine();
+            SimulateMenu();
             if (g_map->hasPickedPoint()) {
                 ImGui::SameLine();
                 if (ImGui::Button("Clear pin"))
@@ -977,6 +1259,7 @@ namespace MissionPlan {
             int next_plan = -1;
             if (next_map >= 0 && next_map < int(g_map_to_plan.size())) next_plan = g_map_to_plan[next_map];
             else if (next_map >= int(g_map_to_plan.size()) && !g_map_to_plan.empty()) next_plan = int(g_plan.size());
+            if (g_preview.active) next_plan = PreviewItem();  // the preview's progress, not the vehicle's
 
             const ImVec2 canvas_min = ImGui::GetCursorScreenPos();
             const ImVec2 canvas_size = ImGui::GetContentRegionAvail();
@@ -1487,6 +1770,13 @@ namespace MissionPlan {
         g_map->setSelectedWaypoint(PlanToMap(g_selected));
         g_map->setNextWaypoint(NextMapIndex());
         g_flight_map->setNextWaypoint(NextMapIndex());
+
+        SimLauncher::Update();
+        TickPreview();
+        if (g_preview.active) {
+            const int item = PreviewItem();
+            g_map->setNextWaypoint(item >= int(g_plan.size()) ? int(g_map_to_plan.size()) : PlanToMap(item));
+        }
     }
 
     namespace {
@@ -1543,7 +1833,9 @@ namespace MissionPlan {
         if (v.plan_map) {
             if (ImGui::Begin(kMapTitle, &v.plan_map, canvas_flags)) {
                 MapToolbar();
-                MapStatusLine();
+                SimStatusLine();
+                if (g_preview.active) PreviewBar();
+                else                  MapStatusLine();
                 g_map->draw("##map");
                 HandleMapEvents();  // only right after draw(): events belong to this frame
                 keyboard_here |= ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);

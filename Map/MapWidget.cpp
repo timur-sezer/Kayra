@@ -360,6 +360,8 @@ void MapWidget::draw(const char* id, ImVec2 size)
         drawHome(dl, mid, ws);
     if (hasPick_)
         drawPin(dl, mid, ws);
+    if (hasGhost_)
+        drawGhost(dl, mid, ws);
     if (hasVehicle_)
         drawVehicle(dl, mid, ws);
 
@@ -538,6 +540,30 @@ void MapWidget::drawHome(ImDrawList* dl, ImVec2 mid, double ws)
     dl->AddCircleFilled(c, r, IM_COL32(150, 70, 210, 240));
     dl->AddCircle(c, r, kWhite, 0, 2.0f);
     centeredText(dl, c, "H", kWhite);
+}
+
+void MapWidget::setGhost(double latDeg, double lonDeg, float headingDeg)
+{
+    hasGhost_ = true;
+    ghostLat_ = latDeg;
+    ghostLon_ = lonDeg;
+    ghostHeading_ = headingDeg;
+}
+
+// Same shape as the vehicle, but violet and hollow, with a soft halo: clearly "not real".
+void MapWidget::drawGhost(ImDrawList* dl, ImVec2 mid, double ws)
+{
+    const ImVec2 c = worldToScreen(lonToX(ghostLon_), latToY(ghostLat_), mid, ws);
+    const float h = ghostHeading_ * float(kPi / 180.0);
+    const float cs = std::cos(h), sn = std::sin(h);
+    auto pt = [&](float x, float y) { return ImVec2(c.x + x * cs - y * sn, c.y + x * sn + y * cs); };
+    const ImU32 violet = IM_COL32(168, 110, 255, 255), fill = IM_COL32(168, 110, 255, 90);
+    dl->AddCircleFilled(c, 22.0f, IM_COL32(168, 110, 255, 40));
+    const ImVec2 tip = pt(0, -16), right = pt(10, 11), notch = pt(0, 5), left = pt(-10, 11);
+    dl->AddTriangleFilled(tip, right, notch, fill);
+    dl->AddTriangleFilled(tip, notch, left, fill);
+    const ImVec2 outline[] = {tip, right, notch, left};
+    dl->AddPolyline(outline, 4, violet, ImDrawFlags_Closed, 2.0f);
 }
 
 void MapWidget::drawVehicle(ImDrawList* dl, ImVec2 mid, double ws)

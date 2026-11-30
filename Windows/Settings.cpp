@@ -40,6 +40,7 @@ namespace Settings {
             f("show_trail", v.show_trail);
             f("follow_on_connect", v.follow_on_connect);
             f("default_altitude_m", v.default_altitude_m);
+            f("takeoff_altitude_m", v.takeoff_altitude_m);
             f("first_item_takeoff", v.first_item_takeoff);
             f("plan_speed_m_s", v.plan_speed_m_s);
             f("window.air_speed", v.windows.air_speed);
@@ -95,6 +96,7 @@ namespace Settings {
             v.rounding = std::clamp(v.rounding, 0.0f, 12.0f);
             v.tile_source = std::clamp(v.tile_source, 0, MapWidget::sourceCount() - 1);
             v.default_altitude_m = std::clamp(v.default_altitude_m, 1.0f, 1000.0f);
+            v.takeoff_altitude_m = std::clamp(v.takeoff_altitude_m, 1.0f, 500.0f);
             v.plan_speed_m_s = std::clamp(v.plan_speed_m_s, 0.5f, 100.0f);
             v.last_view = std::clamp(v.last_view, 0, 2);
             for (float& c : v.accent) c = std::clamp(c, 0.0f, 1.0f);

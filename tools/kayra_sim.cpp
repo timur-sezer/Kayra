@@ -2,21 +2,41 @@
 //
 // It is a real MAVLink autopilot (built on MAVSDK's server plugins) that
 //   - holds a mission on its MissionRawServer, which KAYRA downloads like from a real vehicle,
-//   - flies that mission at constant speed, advancing MISSION_CURRENT at each waypoint,
-//   - publishes position, home, heading, attitude, speeds, GPS and battery.
+//   - answers commands like an autopilot (ActionServer): arm, disarm, takeoff, land,
+//     return to launch, hold, start/pause mission, and the takeoff altitude parameter,
+//   - flies in the matching mode at constant speed (mission: advancing MISSION_CURRENT at
+//     each waypoint; land: auto-disarms on touchdown),
+//   - publishes position, home, heading, attitude, speeds, GPS, battery and status messages.
 //
-// Usage:  kayra-sim [udpout://127.0.0.1:14540] [home_lat home_lon]
+// By default it arms and starts the demo mission by itself a few seconds after starting, so
+// there is something to watch. With --manual it waits on the ground for your commands.
+//
+// With --no-demo it doesn't load its demo mission (KAYRA's Simulate button uploads the plan instead).
+//
+// --exit-with-parent makes it stop when the program that started it (KAYRA) is gone.
+//
+// Usage:  kayra-sim [--manual] [--no-demo] [--exit-with-parent] [udpout://127.0.0.1:14540] [home_lat home_lon]
 // Then in KAYRA connect to the default udpin://0.0.0.0:14540 (same port as PX4 SITL).
 
 #if __has_include(<mavsdk/mavsdk.hpp>)
 #include <mavsdk/mavsdk.hpp>
+#include <mavsdk/plugins/action/action.hpp>
+#include <mavsdk/plugins/action_server/action_server.hpp>
+#if __has_include(<mavsdk/plugins/mavlink_direct_server/mavlink_direct_server.hpp>)
+#include <mavsdk/plugins/mavlink_direct_server/mavlink_direct_server.hpp>
+#define KAYRA_SIM_DIRECT 1
+#endif
 #include <mavsdk/plugins/mission_raw/mission_raw.hpp>
 #include <mavsdk/plugins/mission_raw_server/mission_raw_server.hpp>
+#include <mavsdk/plugins/param_server/param_server.hpp>
 #include <mavsdk/plugins/telemetry_server/telemetry_server.hpp>
 #else
 #include <mavsdk/mavsdk.h>
+#include <mavsdk/plugins/action/action.h>
+#include <mavsdk/plugins/action_server/action_server.h>
 #include <mavsdk/plugins/mission_raw/mission_raw.h>
 #include <mavsdk/plugins/mission_raw_server/mission_raw_server.h>
+#include <mavsdk/plugins/param_server/param_server.h>
 #include <mavsdk/plugins/telemetry_server/telemetry_server.h>
 #endif
 
@@ -28,6 +48,10 @@
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -116,21 +140,36 @@ int internal_port(const std::string& url)
     return (port > 0 ? port : 14540) + 59;
 }
 
-bool upload_mission(const std::vector<MissionRaw::MissionItem>& items, int port)
+// The simulator's built-in "pilot": a second MAVLink client on a private local link that loads the
+// demo mission (exactly as a GCS would) and, unless --manual, arms and starts it.
+void controller(std::vector<MissionRaw::MissionItem> items, int port, bool manual, bool demo)
 {
     Mavsdk gcs{Mavsdk::Configuration{246, 190, true}};  // sysid differs from KAYRA's
     if (gcs.add_any_connection("udpout://127.0.0.1:" + std::to_string(port)) != ConnectionResult::Success)
-        return false;
+        return;
     auto system = gcs.first_autopilot(10.0);
-    if (!system)
-        return false;
-    MissionRaw mission{*system};
-    const auto result = mission.upload_mission(items);
-    if (result != MissionRaw::Result::Success) {
-        std::cerr << "kayra-sim: mission upload failed: " << result << "\n";
-        return false;
+    if (!system) {
+        std::cerr << "kayra-sim: controller could not reach the autopilot\n";
+        return;
     }
-    return true;
+    MissionRaw mission{*system};
+    Action action{*system};
+    if (demo) {
+        const auto up = mission.upload_mission(items);
+        if (up != MissionRaw::Result::Success)
+            std::cerr << "kayra-sim: mission upload failed: " << up << "\n";
+    }
+
+    if (!manual) {
+        for (int i = 0; i < 50 && !g_stop; ++i) std::this_thread::sleep_for(100ms);  // "boot" for 5 s
+        if (!g_stop) {
+            const auto armed = action.arm();
+            const auto started = mission.start_mission();
+            std::cout << "kayra-sim: auto start: arm " << armed << ", start mission " << started << "\n";
+        }
+    }
+    while (!g_stop)
+        std::this_thread::sleep_for(100ms);  // keep the link open until the simulator stops
 }
 } // namespace
 
@@ -138,8 +177,16 @@ int main(int argc, char** argv)
 {
     std::string url = "udpout://127.0.0.1:14540";
     double home_lat = 47.397742, home_lon = 8.545594;  // PX4 SITL default home (Zurich)
-    if (argc >= 2) url = argv[1];
-    if (argc >= 4) { home_lat = std::atof(argv[2]); home_lon = std::atof(argv[3]); }
+    bool manual = false, demo = true, exit_with_parent = false;
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--manual") manual = true;
+        else if (std::string(argv[i]) == "--no-demo") demo = false;
+        else if (std::string(argv[i]) == "--exit-with-parent") exit_with_parent = true;
+        else args.push_back(argv[i]);
+    }
+    if (args.size() >= 1) url = args[0];
+    if (args.size() >= 3) { home_lat = std::atof(args[1].c_str()); home_lon = std::atof(args[2].c_str()); }
 
     std::cout << std::unitbuf;  // log lines appear immediately, also when redirected to a file
     std::signal(SIGINT, [](int) { g_stop = true; });
@@ -155,10 +202,35 @@ int main(int argc, char** argv)
     auto server = mavsdk.server_component();
     TelemetryServer telemetry{server};
     MissionRawServer mission_server{server};
+    ActionServer action_server{server};
+    ParamServer params{server};
 
+    params.provide_param_float("MIS_TAKEOFF_ALT", 20.0f);  // what Action::set_takeoff_altitude() writes
+    action_server.set_armable(true, true);
+    action_server.set_disarmable(true, true);
+    action_server.set_allow_takeoff(true);
+    ActionServer::AllowableFlightModes modes{};
+    modes.can_auto_mode = modes.can_guided_mode = modes.can_stabilize_mode = true;
+    modes.can_auto_rtl_mode = modes.can_auto_takeoff_mode = modes.can_auto_land_mode = true;
+    action_server.set_allowable_flight_modes(modes);
+    // Note: MAVSDK's ActionServer always rejects a change to Hold (so "Hold" and "Pause mission"
+    // are refused by this simulator); PX4 accepts them.
+
+    using Mode = ActionServer::FlightMode;
     std::mutex mutex;
     std::vector<MissionRaw::MissionItem> mission;
     int current = -1;
+    bool armed = false;
+    Mode mode = Mode::Hold;
+
+    auto say = [&](TelemetryServer::StatusTextType type, const std::string& text) {
+        TelemetryServer::StatusText st{};
+        st.type = type;
+        st.text = text;
+        telemetry.publish_status_text(st);
+        std::cout << "kayra-sim: " << text << "\n";
+    };
+    using ST = TelemetryServer::StatusTextType;
 
     mission_server.subscribe_incoming_mission([&](MissionRawServer::Result result, MissionRawServer::MissionPlan plan) {
         if (result != MissionRawServer::Result::Success)
@@ -178,11 +250,65 @@ int main(int argc, char** argv)
         std::cout << "kayra-sim: flying to mission item " << current << "\n";
     });
 
-    std::cout << "kayra-sim: autopilot on " << url << ", home " << home_lat << ", " << home_lon << "\n";
-    std::thread uploader([&] {
-        if (!upload_mission(demo_mission(home_lat, home_lon), internal_port(url)))
-            std::cerr << "kayra-sim: could not load the demo mission\n";
+    action_server.subscribe_arm_disarm([&](ActionServer::Result r, ActionServer::ArmDisarm ad) {
+        if (r != ActionServer::Result::Success) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            armed = ad.arm;
+            if (!armed) mode = Mode::Hold;
+        }
+        say(ST::Info, ad.arm ? "Armed" : "Disarmed");
     });
+    action_server.subscribe_flight_mode_change([&](ActionServer::Result r, Mode m) {
+        if (r != ActionServer::Result::Success) return;
+        { std::lock_guard<std::mutex> lock(mutex); mode = m; }
+        std::ostringstream ss;
+        ss << "Mode: " << m;
+        say(ST::Info, ss.str());
+    });
+    action_server.subscribe_takeoff([&](ActionServer::Result r, bool takeoff) {
+        if (r != ActionServer::Result::Success || !takeoff) return;
+        bool ok;
+        { std::lock_guard<std::mutex> lock(mutex); ok = armed; if (ok) mode = Mode::Takeoff; }
+        if (ok) action_server.set_flight_mode(Mode::Takeoff);  // shows as "Takeoff" in the heartbeat
+        if (ok) say(ST::Info, "Taking off");
+        else    say(ST::Warning, "Takeoff rejected: not armed");
+    });
+    action_server.subscribe_land([&](ActionServer::Result r, bool land) {
+        if (r != ActionServer::Result::Success || !land) return;
+        { std::lock_guard<std::mutex> lock(mutex); mode = Mode::Land; }
+        say(ST::Info, "Landing");
+    });
+
+#ifdef KAYRA_SIM_DIRECT
+    // ActionServer has no handler for MAV_CMD_NAV_LAND (Action::land() would time out): answer it here.
+    MavlinkDirectServer direct{server};
+    auto on_command = [&](MavlinkDirectServer::MavlinkMessage msg) {
+        // NAV_TAKEOFF: MAVSDK 4 puts the takeoff altitude in param7 (ActionServer doesn't pass it on)
+        if (msg.fields_json.find("\"command\":22,") != std::string::npos) {
+            const size_t at = msg.fields_json.find("\"param7\":");
+            const float a = at == std::string::npos ? NAN : std::strtof(msg.fields_json.c_str() + at + 9, nullptr);
+            if (std::isfinite(a) && a > 0.0f) params.provide_param_float("MIS_TAKEOFF_ALT", a);
+            return;
+        }
+        if (msg.fields_json.find("\"command\":21,") == std::string::npos)
+            return;  // only NAV_LAND
+        MavlinkDirectServer::MavlinkMessage ack{};
+        ack.message_name = "COMMAND_ACK";
+        ack.target_system_id = msg.system_id;
+        ack.target_component_id = msg.component_id;
+        ack.fields_json = "{\"command\":21,\"result\":0,\"progress\":0,\"result_param2\":0,\"target_system\":"
+                        + std::to_string(msg.system_id) + ",\"target_component\":" + std::to_string(msg.component_id) + "}";
+        direct.send_message(ack);
+        action_server.set_flight_mode(Mode::Land);
+    };
+    direct.subscribe_message("COMMAND_LONG", on_command);
+    direct.subscribe_message("COMMAND_INT", on_command);
+#endif
+
+    std::cout << "kayra-sim: autopilot on " << url << ", home " << home_lat << ", " << home_lon
+              << (manual ? " (manual: waiting for commands)" : "") << "\n";
+    std::thread pilot(controller, demo_mission(home_lat, home_lon), internal_port(url), manual, demo);
 
     // Vehicle state
     double lat = home_lat, lon = home_lon, alt = 0.0, heading = 0.0, roll = 0.0;
@@ -191,38 +317,82 @@ int main(int argc, char** argv)
     const double dt = 1.0 / kRateHz;
     auto next_tick = std::chrono::steady_clock::now();
     int tick = 0;
-    double hold_s = 0.0;  // wait a few seconds on the ground before taking off
+    bool rtl_home_reached = false;
+    bool landed_reported = true;
 
+#ifndef _WIN32
+    const pid_t parent = getppid();
+#endif
     while (!g_stop) {
+#ifndef _WIN32
+        if (exit_with_parent && getppid() != parent) {  // KAYRA quit or crashed: don't linger
+            std::cout << "kayra-sim: parent process is gone, stopping\n";
+            g_stop = true;  // also ends the controller thread
+            break;
+        }
+#endif
         double vn = 0, ve = 0, vd = 0, target_heading = heading;
         bool advance = false;
+        // Fly towards a point at `talt` (relative m); returns the remaining horizontal distance.
+        auto fly_to = [&](double tlat, double tlon, double talt) {
+            const double d = distance_m(lat, lon, tlat, tlon);
+            if (d > 0.5) {
+                target_heading = bearing_deg(lat, lon, tlat, tlon);
+                const double step = std::min(kCruiseSpeed, d / dt);
+                vn = step * std::cos(target_heading * kPi / 180.0);
+                ve = step * std::sin(target_heading * kPi / 180.0);
+            }
+            vd = -std::clamp(talt - alt, -kClimbSpeed, kClimbSpeed);
+            return d;
+        };
         {
             std::lock_guard<std::mutex> lock(mutex);
-            hold_s += dt;
-            if (hold_s > 8.0 && current >= 0 && current < int(mission.size())) {
+            if (!armed) {
+                vd = alt > 0.0 ? kClimbSpeed : 0.0;  // disarmed in the air: come down (gently, it's a sim)
+            }
+            else if (mode == Mode::Mission && current >= 0 && current < int(mission.size())) {
                 const auto& it = mission[current];
                 const bool positional = it.frame != 2 && (it.x != 0 || it.y != 0);
-                if (!positional) {
-                    advance = true;  // commands complete immediately
+                if (it.command == 20 /* RETURN_TO_LAUNCH */) {
+                    advance = true;
+                    mode = Mode::ReturnToLaunch;
+                    action_server.set_flight_mode(Mode::ReturnToLaunch);
+                }
+                else if (!positional) {
+                    advance = true;  // other commands complete immediately
                 }
                 else {
-                    const double tlat = it.x * 1e-7, tlon = it.y * 1e-7;
-                    const double d = distance_m(lat, lon, tlat, tlon);
-                    const double dz = it.z - alt;
-                    if (d < kAcceptRadius && std::abs(dz) < 1.0) {
+                    const double d = fly_to(it.x * 1e-7, it.y * 1e-7, it.z);
+                    if (d < kAcceptRadius && std::abs(it.z - alt) < 1.0) {
                         advance = true;
-                    }
-                    else {
-                        if (d > 0.5) {
-                            target_heading = bearing_deg(lat, lon, tlat, tlon);
-                            const double step = std::min(kCruiseSpeed, d / dt);
-                            vn = step * std::cos(target_heading * kPi / 180.0);
-                            ve = step * std::sin(target_heading * kPi / 180.0);
-                        }
-                        vd = -std::clamp(dz, -kClimbSpeed, kClimbSpeed);
+                        if (it.command == 21 /* LAND */ && alt < 0.1) action_server.set_armed_state(false);
                     }
                 }
             }
+            else if (mode == Mode::Takeoff) {
+                const float target = params.retrieve_param_float("MIS_TAKEOFF_ALT").second;
+                fly_to(lat, lon, target);
+                if (std::abs(target - alt) < 0.3) { mode = Mode::Hold; action_server.set_flight_mode(Mode::Hold); }
+            }
+            else if (mode == Mode::ReturnToLaunch) {
+                const double rtl_alt = std::max(30.0, alt);
+                if (!rtl_home_reached) {
+                    const bool high_enough = alt > rtl_alt - 1.0;
+                    if (!high_enough) vd = -kClimbSpeed;
+                    else if (fly_to(home_lat, home_lon, rtl_alt) < kAcceptRadius) rtl_home_reached = true;
+                }
+                if (rtl_home_reached) { mode = Mode::Land; action_server.set_flight_mode(Mode::Land); }
+            }
+            else if (mode == Mode::Land) {
+                vd = alt > 0.0 ? std::min(1.5, alt / dt) : 0.0;
+            }
+            if (mode != Mode::ReturnToLaunch) rtl_home_reached = false;
+
+            // Touchdown: disarm like a real autopilot
+            if (armed && alt <= 0.0 && vd >= 0.0 && (mode == Mode::Land)) {
+                if (!landed_reported) { landed_reported = true; action_server.set_armed_state(false); }
+            }
+            if (alt > 0.5) landed_reported = false;
         }
         if (advance)
             mission_server.set_current_item_complete();
@@ -263,7 +433,7 @@ int main(int argc, char** argv)
         hud.airspeed_m_s = float(ground_speed);
         hud.groundspeed_m_s = float(ground_speed);
         hud.climb_rate_m_s = float(-vd);
-        hud.throttle_percentage = float(ground_speed > 0.1 || vd != 0 ? 55.0 : 0.0);
+        hud.throttle_percentage = float(ground_speed > 0.1 || vd != 0 ? 55.0 : (alt > 0.5 ? 40.0 : 0.0));
         hud.heading_deg = float(heading);
         hud.absolute_altitude_m = float(home_amsl + alt);
         telemetry.publish_visual_flight_rules_hud(hud);
@@ -296,7 +466,7 @@ int main(int argc, char** argv)
         std::this_thread::sleep_until(next_tick);
     }
 
-    uploader.join();
+    pilot.join();
     std::cout << "kayra-sim: stopped\n";
     return 0;
 }

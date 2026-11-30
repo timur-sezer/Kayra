@@ -111,7 +111,35 @@ namespace backend {
     extern std::atomic<bool>  Is_available;
     extern std::atomic<float> Signal_strength_percent;  // 0..100, NaN if unknown
 
-    // Starts connecting in a background thread; returns immediately.
+    // --- Vehicle commands ---
+    enum class Command : int {
+        Arm = 0, Disarm, Takeoff, Land, ReturnToLaunch, Hold, StartMission, PauseMission, Count
+    };
+    const char* command_name(Command c);   // "Arm", "Return to launch", ...
+
+    // Sends a command asynchronously; the result shows in command_status().
+    // Takeoff climbs to `takeoff_altitude_m` (above home) when it is given (> 0).
+    // Returns false (and sends nothing) if not connected or another command is still waiting for its answer.
+    bool send_command(Command c, float takeoff_altitude_m = 0.0f);
+    bool command_busy();                   // a command is waiting for the vehicle's answer
+    std::string command_status();          // e.g. "Takeoff: accepted", "Arm: denied (not armable)"
+    bool command_ok();                     // false if the last command failed
+
+    // --- Vehicle messages (MAVLink STATUSTEXT) ---
+    // Also printed to stdout (the Terminal window) as "[vehicle] WARNING: ...".
+    struct VehicleMessage {
+        int severity = 6;        // MAV_SEVERITY: 0 emergency ... 3 error, 4 warning, 5 notice, 6 info, 7 debug
+        std::string text;
+        double age_s = 0.0;      // seconds since it arrived
+    };
+    VehicleMessage last_vehicle_message();       // the latest notice or worse; empty text if none
+    const char* severity_name(int severity);     // "ERROR", "WARNING", ...
+
+    // Seconds since the last telemetry update from the vehicle; NaN if none yet.
+    double telemetry_age_s();
+
+    // Starts connecting in a background thread; returns immediately. It keeps waiting for an
+    // autopilot until one answers or disconnect() is called (status_text() shows how long).
     // Examples: "udpin://0.0.0.0:14540" (PX4 SITL), "serial:///dev/ttyUSB0:57600".
     // Returns false if already connecting/connected.
     bool connect(const std::string& connection_url);

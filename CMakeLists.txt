@@ -76,6 +76,7 @@ add_executable(KAYRA
         Windows/Mission_Export.cpp
         Windows/Node_Editor_View.cpp
         Windows/Aircraft_View.cpp
+        Windows/Sim_Launcher.cpp
         Windows/Mission_Export.h
         Windows/File_Dialog.h
 )
@@ -102,6 +103,9 @@ if(MAVSDK_FOUND)
     # Fake vehicle for testing without PX4/ArduPilot: ./build/kayra-sim
     add_executable(kayra-sim tools/kayra_sim.cpp)
     target_link_libraries(kayra-sim PRIVATE MAVSDK::mavsdk Threads::Threads)
+    # Mission Plan -> Simulate -> "Fly in kayra-sim" starts this executable
+    target_compile_definitions(KAYRA PRIVATE KAYRA_SIM_PATH="$<TARGET_FILE:kayra-sim>")
+    add_dependencies(KAYRA kayra-sim)
 else()
     message(WARNING "MAVSDK not found: building without telemetry support")
 endif()

@@ -65,6 +65,10 @@ public:
     void setFollowVehicle(bool follow) { follow_ = follow; }
     bool followVehicle() const { return follow_; }
 
+    // Preview ("ghost") aircraft: a hollow marker that flies the plan in a simulated preview.
+    void setGhost(double latDeg, double lonDeg, float headingDeg);
+    void clearGhost() { hasGhost_ = false; }
+
     void setHome(double latDeg, double lonDeg);
     void clearHome() { hasHome_ = false; }
 
@@ -106,6 +110,7 @@ private:
     void drawMission(ImDrawList* dl, ImVec2 mid, double ws);
     void drawHome(ImDrawList* dl, ImVec2 mid, double ws);
     void drawVehicle(ImDrawList* dl, ImVec2 mid, double ws);
+    void drawGhost(ImDrawList* dl, ImVec2 mid, double ws);
 
     std::string cacheRoot_;
     std::unique_ptr<TileManager> tiles_;
@@ -122,6 +127,10 @@ private:
     float vehicleHeading_ = 0.0f;
     struct WorldPoint { double x, y; };  // normalized Web Mercator (float is too coarse at high zoom)
     std::vector<WorldPoint> trail_;
+
+    bool hasGhost_ = false;
+    double ghostLat_ = 0.0, ghostLon_ = 0.0;
+    float ghostHeading_ = 0.0f;
 
     bool hasHome_ = false;
     double homeLat_ = 0.0, homeLon_ = 0.0;

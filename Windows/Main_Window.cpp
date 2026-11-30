@@ -137,7 +137,7 @@ namespace MyWindow {
 
         // Right: Connection, Flight Data
         ImGuiID connection = 0, flight_data = 0;
-        ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.41f, &connection, &flight_data);
+        ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.64f, &connection, &flight_data);
 
         // Center: map, terminal strip, then a row of four equal gauges
         ImGuiID upper = 0, gauges = 0, map = 0, terminal = 0;
@@ -378,6 +378,85 @@ namespace MyWindow {
         snprintf(connection_url, sizeof(connection_url), "%s", url);
     }
 
+    // Vehicle commands (in the Connection window). Arm, disarm and takeoff ask first.
+    static void CommandsSection()
+    {
+        using C = backend::Command;
+        static C pending = C::Count;  // command waiting for confirmation
+
+        const bool live = backend::connection_state == backend::ConnectionState::Connected;
+        const bool busy = backend::command_busy();
+        const bool armed = backend::Is_armed;
+
+        Theme::Section("Commands");
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float bw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+        auto button = [&](C c, const char* label, bool confirm, bool enabled = true) {
+            ImGui::BeginDisabled(!live || busy || !enabled);
+            if (ImGui::Button(label, ImVec2(bw, 0))) {
+                if (confirm) { pending = c; ImGui::OpenPopup("Confirm command"); }
+                else         backend::send_command(c);
+            }
+            ImGui::EndDisabled();
+        };
+
+        if (armed) button(C::Disarm, "Disarm", true);
+        else       button(C::Arm, "Arm", true);
+        ImGui::SameLine();
+        button(C::Takeoff, "Takeoff", true, armed);
+        button(C::Land, "Land", false, armed);
+        ImGui::SameLine();
+        button(C::ReturnToLaunch, "Return", false, armed);
+        button(C::StartMission, "Start mission", false, backend::Mission_total > 0);
+        ImGui::SameLine();
+        button(C::Hold, "Hold", false, armed);
+
+        // Confirmation
+        if (ImGui::BeginPopupModal("Confirm command", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            Settings::Values& v = Settings::Get();
+            switch (pending) {
+                case C::Arm:     ImGui::TextUnformatted("Arm the vehicle? Motors may start spinning."); break;
+                case C::Disarm:  ImGui::TextUnformatted("Disarm the vehicle? In the air this may be refused,\nor stop the motors."); break;
+                case C::Takeoff:
+                    ImGui::TextUnformatted("Take off and hold at");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(110.0f * Theme::Scale());
+                    ImGui::DragFloat("##takeoff_alt", &v.takeoff_altitude_m, 0.5f, 1.0f, 500.0f, "%.1f m");
+                    ImGui::TextDisabled("Altitude above home.");
+                    break;
+                default: break;
+            }
+            ImGui::Spacing();
+            if (Theme::PrimaryButton(backend::command_name(pending), ImVec2(140.0f * Theme::Scale(), 0))) {
+                backend::send_command(pending, pending == C::Takeoff ? v.takeoff_altitude_m : 0.0f);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(100.0f * Theme::Scale(), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+                ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        // Result of the last command
+        const std::string status = backend::command_status();
+        if (!status.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            if (busy)                         ImGui::TextDisabled("%s", status.c_str());
+            else if (backend::command_ok())   ImGui::TextColored(kGood, "%s", status.c_str());
+            else                              ImGui::TextColored(kBad, "%s", status.c_str());
+            ImGui::PopTextWrapPos();
+        }
+
+        // Latest important message from the autopilot (shown for a minute)
+        const backend::VehicleMessage msg = backend::last_vehicle_message();
+        if (!msg.text.empty() && msg.age_s < 60.0) {
+            const ImVec4 col = msg.severity <= 3 ? kBad : msg.severity == 4 ? kWarn : Theme::P().text_dim;
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(col, "%s: %s", backend::severity_name(msg.severity), msg.text.c_str());
+            ImGui::PopTextWrapPos();
+        }
+    }
+
     static void ConnectionWindow(bool* p_open)
     {
         if (!*p_open) return;
@@ -422,8 +501,19 @@ namespace MyWindow {
                 const std::string mode = backend::flight_mode();
                 Row("Flight mode", mode.empty() ? "--" : mode.c_str());
                 StatusRow("Armed", backend::Is_armed, "ARMED", "Disarmed");
+                // How fresh the data is: amber after 2 s without updates
+                const double age = backend::telemetry_age_s();
+                char buf[32];
+                if (std::isfinite(age) && backend::mavsdk_connected) {
+                    snprintf(buf, sizeof(buf), age < 1.0 ? "live" : "%.0f s ago", age);
+                    Row("Last data", buf, age > 2.0 ? &kWarn : nullptr);
+                }
+                else {
+                    Row("Last data", "--");
+                }
                 ImGui::EndTable();
             }
+            CommandsSection();
         }
         ImGui::End();
     }

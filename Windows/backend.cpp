@@ -1,8 +1,10 @@
 #include "backend.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -14,10 +16,12 @@
 // MAVSDK 4 renamed its headers from .h to .hpp; support both (Docker image uses v3).
 #if __has_include(<mavsdk/mavsdk.hpp>)
 #include <mavsdk/mavsdk.hpp>
+#include <mavsdk/plugins/action/action.hpp>
 #include <mavsdk/plugins/telemetry/telemetry.hpp>
 #include <mavsdk/plugins/mission_raw/mission_raw.hpp>
 #else
 #include <mavsdk/mavsdk.h>
+#include <mavsdk/plugins/action/action.h>
 #include <mavsdk/plugins/telemetry/telemetry.h>
 #include <mavsdk/plugins/mission_raw/mission_raw.h>
 #endif
@@ -139,6 +143,27 @@ namespace backend {
             return ss.str();
         }
 
+        // Commands, vehicle messages and data age (strings under g_text_mutex)
+        std::atomic<bool> g_command_busy{false};
+        std::string       g_command_status;
+        bool              g_command_ok = true;
+        VehicleMessage    g_vehicle_message;
+        std::chrono::steady_clock::time_point g_vehicle_message_time;
+        std::atomic<int64_t> g_last_update{0};  // steady_clock ticks of the last telemetry callback; 0 none
+
+        int64_t now_ticks() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
+        [[maybe_unused]] void touch() { g_last_update = now_ticks(); }
+
+        [[maybe_unused]] void set_command_status(const std::string& s, bool ok)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_text_mutex);
+                g_command_status = s;
+                g_command_ok = ok;
+            }
+            std::cout << "[command] " << s << std::endl;
+        }
+
         void set_state(ConnectionState s)
         {
             connection_state = s;
@@ -169,9 +194,66 @@ namespace backend {
                              &Is_magnetometer_calibration_ok, &Is_local_position_ok, &Is_global_position_ok,
                              &Is_home_position_ok, &Is_armable, &Is_armed, &Was_available_once, &Is_available })
                 b->store(false);
+            g_last_update = 0;
+            g_command_busy = false;
             std::lock_guard<std::mutex> lock(g_text_mutex);
             g_flight_mode.clear();
+            g_command_status.clear();
+            g_command_ok = true;
+            g_vehicle_message = VehicleMessage{};
         }
+    }
+
+    const char* command_name(Command c)
+    {
+        switch (c) {
+            case Command::Arm:            return "Arm";
+            case Command::Disarm:         return "Disarm";
+            case Command::Takeoff:        return "Takeoff";
+            case Command::Land:           return "Land";
+            case Command::ReturnToLaunch: return "Return to launch";
+            case Command::Hold:           return "Hold";
+            case Command::StartMission:   return "Start mission";
+            case Command::PauseMission:   return "Pause mission";
+            case Command::Count:          break;
+        }
+        return "?";
+    }
+
+    const char* severity_name(int severity)
+    {
+        static const char* const names[] = {"EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"};
+        return severity >= 0 && severity < 8 ? names[severity] : "INFO";
+    }
+
+    bool command_busy() { return g_command_busy; }
+
+    std::string command_status()
+    {
+        std::lock_guard<std::mutex> lock(g_text_mutex);
+        return g_command_status;
+    }
+
+    bool command_ok()
+    {
+        std::lock_guard<std::mutex> lock(g_text_mutex);
+        return g_command_ok;
+    }
+
+    VehicleMessage last_vehicle_message()
+    {
+        std::lock_guard<std::mutex> lock(g_text_mutex);
+        VehicleMessage m = g_vehicle_message;
+        if (!m.text.empty())
+            m.age_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_vehicle_message_time).count();
+        return m;
+    }
+
+    double telemetry_age_s()
+    {
+        const int64_t t = g_last_update;
+        if (t == 0) return kNaN;
+        return std::chrono::duration<double>(std::chrono::steady_clock::duration(now_ticks() - t)).count();
     }
 
     std::string status_text()
@@ -250,6 +332,7 @@ namespace backend {
         std::shared_ptr<mavsdk::System>    g_system;
         std::unique_ptr<mavsdk::Telemetry> g_telemetry;
         std::unique_ptr<mavsdk::MissionRaw> g_mission_raw;
+        std::unique_ptr<mavsdk::Action>     g_action;
 
         // Incremented on every connect/disconnect, so late callbacks from an old link are ignored.
         std::atomic<int> g_generation{0};
@@ -260,7 +343,11 @@ namespace backend {
         std::thread       g_worker;
         std::atomic<bool> g_cancel{false};
 
-        constexpr double kDiscoveryTimeoutS = 10.0;
+        // Telemetry rates requested from the vehicle (Hz). PX4 defaults are lower for some of these;
+        // a vehicle that refuses keeps its own rates (the request is only logged).
+        constexpr double kRateAttitudeHz = 20.0;
+        constexpr double kRatePositionHz = 10.0;
+        constexpr double kRateVelocityHz = 10.0;
 
         // Asynchronous; safe to call from MAVSDK callbacks (takes no locks besides g_mission_mutex).
         void start_mission_download(mavsdk::MissionRaw& mission_raw, int generation)
@@ -349,6 +436,7 @@ namespace backend {
                 Position_longitude         = pos.longitude_deg;
                 Position_altitude          = pos.absolute_altitude_m;
                 Position_relative_altitude = pos.relative_altitude_m;
+                touch();
             });
 
             telemetry.subscribe_battery([](const T::Battery& batt) {
@@ -358,12 +446,14 @@ namespace backend {
                 Battery_capacity_consumed = batt.capacity_consumed_ah;
                 Battery_remaining_percent = batt.remaining_percent;
                 Battery_time_remaining    = batt.time_remaining_s;
+                touch();
             });
 
             telemetry.subscribe_attitude_euler([](const T::EulerAngle& e) {
                 Attitude_roll_deg  = e.roll_deg;
                 Attitude_pitch_deg = e.pitch_deg;
                 Attitude_yaw_deg   = e.yaw_deg;
+                touch();
             });
 
             telemetry.subscribe_heading([](const T::Heading& h) {
@@ -419,6 +509,29 @@ namespace backend {
                 Signal_strength_percent = rc.signal_strength_percent;
             });
 
+            // Messages from the autopilot (pre-arm failures, mode changes, warnings, ...)
+            telemetry.subscribe_status_text([](const T::StatusText& st) {
+                const int severity = 7 - std::clamp(int(st.type), 0, 7);  // StatusTextType runs Debug(0)..Emergency(7)
+                std::cout << "[vehicle] " << severity_name(severity) << ": " << st.text << std::endl;
+                if (severity <= 5) {  // notice or worse: keep for the GUI
+                    std::lock_guard<std::mutex> lock(g_text_mutex);
+                    g_vehicle_message.severity = severity;
+                    g_vehicle_message.text = st.text;
+                    g_vehicle_message_time = std::chrono::steady_clock::now();
+                }
+            });
+
+            // Smoother gauges and 3D view: ask for faster attitude/position updates.
+            auto log_rate = [](const char* what) {
+                return [what](T::Result r) {
+                    if (r != T::Result::Success)
+                        std::cout << "[backend] Vehicle kept its own " << what << " rate (" << r << ")" << std::endl;
+                };
+            };
+            telemetry.set_rate_attitude_euler_async(kRateAttitudeHz, log_rate("attitude"));
+            telemetry.set_rate_position_async(kRatePositionHz, log_rate("position"));
+            telemetry.set_rate_velocity_ned_async(kRateVelocityHz, log_rate("velocity"));
+
             system.subscribe_is_connected([](bool connected) {
                 const ConnectionState s = connection_state.load();
                 if (!connected && s == ConnectionState::Connected) {
@@ -448,24 +561,26 @@ namespace backend {
 
             set_status("Waiting for autopilot on " + url + " ...");
 
+            // Wait until an autopilot answers (it may still be booting) or the user cancels.
             // Poll in short slices so disconnect()/shutdown() can cancel quickly.
             std::optional<std::shared_ptr<mavsdk::System>> system;
-            const auto deadline = std::chrono::steady_clock::now()
-                                + std::chrono::duration<double>(kDiscoveryTimeoutS);
-            while (!g_cancel && std::chrono::steady_clock::now() < deadline) {
+            const auto start = std::chrono::steady_clock::now();
+            int reported_s = 0;
+            while (!g_cancel) {
                 system = mav->first_autopilot(0.25);
                 if (system)
                     break;
+                const int waited = int(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                if (waited >= reported_s + 10) {  // a reminder every 10 s, so the Terminal shows it is still trying
+                    reported_s = waited - waited % 10;
+                    set_status("Still waiting for an autopilot on " + url + " (" + std::to_string(reported_s)
+                               + " s). Check the vehicle is on and the URL/port is right.");
+                }
             }
 
-            if (g_cancel) {
+            if (g_cancel || !system) {
                 set_state(ConnectionState::Disconnected);
                 set_status("Connection cancelled");
-                return;
-            }
-            if (!system) {
-                set_state(ConnectionState::Failed);
-                set_status("No autopilot found within 10 s on " + url);
                 return;
             }
 
@@ -473,6 +588,7 @@ namespace backend {
             subscribe_all(*telemetry, **system);
             auto mission_raw = std::make_unique<mavsdk::MissionRaw>(*system);
             subscribe_mission(*mission_raw, generation);
+            auto action = std::make_unique<mavsdk::Action>(*system);
 
             {
                 std::lock_guard<std::mutex> lock(g_link_mutex);
@@ -480,6 +596,7 @@ namespace backend {
                 g_system      = *system;
                 g_telemetry   = std::move(telemetry);
                 g_mission_raw = std::move(mission_raw);
+                g_action      = std::move(action);
             }
             set_state(ConnectionState::Connected);
             set_status("Connected to autopilot on " + url);
@@ -489,6 +606,13 @@ namespace backend {
         {
             if (g_worker.joinable())
                 g_worker.join();
+        }
+
+        std::thread g_command_thread;  // multi-step commands (takeoff with altitude)
+        void join_command_thread()
+        {
+            if (g_command_thread.joinable())
+                g_command_thread.join();
         }
 
         // Joins the worker if main() forgets to call shutdown() (an unjoined std::thread aborts).
@@ -516,9 +640,11 @@ namespace backend {
     {
         g_cancel = true;
         join_worker();
+        join_command_thread();  // uses the Action plugin, so before it is destroyed below
         ++g_generation;
         {
             std::lock_guard<std::mutex> lock(g_link_mutex);
+            g_action.reset();
             g_mission_raw.reset();
             g_telemetry.reset();
             g_system.reset();
@@ -627,7 +753,91 @@ namespace backend {
         return true;
     }
 
+    namespace {
+        // Finishes a command: clears the busy flag and reports the vehicle's answer.
+        template <typename ResultT>
+        void finish_command(Command c, int generation, ResultT result, bool success)
+        {
+            g_command_busy = false;
+            if (generation != g_generation)
+                return;  // answer for a link that has been closed
+            std::ostringstream ss;
+            ss << command_name(c);
+            if (success) {
+                ss << ": accepted";
+            }
+            else {
+                ss << ": " << result;
+                if (c == Command::Arm && !Is_armable)
+                    ss << " (vehicle not ready to arm; see Health and the vehicle messages)";
+            }
+            set_command_status(ss.str(), success);
+        }
+
+        std::function<void(mavsdk::Action::Result)> action_done(Command c, int generation)
+        {
+            return [c, generation](mavsdk::Action::Result r) {
+                finish_command(c, generation, r, r == mavsdk::Action::Result::Success);
+            };
+        }
+
+        std::function<void(mavsdk::MissionRaw::Result)> mission_done(Command c, int generation)
+        {
+            return [c, generation](mavsdk::MissionRaw::Result r) {
+                finish_command(c, generation, r, r == mavsdk::MissionRaw::Result::Success);
+            };
+        }
+    }
+
+    bool send_command(Command c, float takeoff_altitude_m)
+    {
+        std::lock_guard<std::mutex> lock(g_link_mutex);
+        if (!g_action || !g_mission_raw || connection_state != ConnectionState::Connected || g_command_busy)
+            return false;
+
+        g_command_busy = true;
+        const int generation = g_generation;
+        set_command_status(std::string(command_name(c)) + " ...", true);
+
+        switch (c) {
+            case Command::Arm:            g_action->arm_async(action_done(c, generation)); break;
+            case Command::Disarm:         g_action->disarm_async(action_done(c, generation)); break;
+            case Command::Land:           g_action->land_async(action_done(c, generation)); break;
+            case Command::ReturnToLaunch: g_action->return_to_launch_async(action_done(c, generation)); break;
+            case Command::Hold:           g_action->hold_async(action_done(c, generation)); break;
+            case Command::StartMission:   g_mission_raw->start_mission_async(mission_done(c, generation)); break;
+            case Command::PauseMission:   g_mission_raw->pause_mission_async(mission_done(c, generation)); break;
+            case Command::Takeoff:
+                if (!(takeoff_altitude_m > 0.0f)) {
+                    g_action->takeoff_async(action_done(c, generation));
+                    break;
+                }
+                // Two steps (set the takeoff altitude, then take off) run on a short-lived thread with
+                // MAVSDK's blocking calls; disconnect() joins it before the plugins are destroyed.
+                join_command_thread();
+                g_command_thread = std::thread([action = g_action.get(), c, generation, takeoff_altitude_m] {
+                    const auto set = action->set_takeoff_altitude(takeoff_altitude_m);
+                    if (set != mavsdk::Action::Result::Success)
+                        std::cout << "[command] Could not set the takeoff altitude (" << set
+                                  << "); the vehicle uses its own" << std::endl;
+                    if (generation != g_generation || g_cancel) {
+                        g_command_busy = false;
+                        return;
+                    }
+                    const auto r = action->takeoff();
+                    finish_command(c, generation, r, r == mavsdk::Action::Result::Success);
+                });
+                break;
+            case Command::Count:
+                g_command_busy = false;
+                return false;
+        }
+        return true;
+    }
+
 #else  // ---- Built without MAVSDK: keep the GUI working, report why it can't connect ----
+
+    bool send_command(Command, float) { return false; }
 
     bool has_mavsdk() { return false; }
 
