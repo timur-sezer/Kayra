@@ -54,6 +54,7 @@ namespace Settings {
             f("window.location", v.windows.location);
             f("window.flight_data", v.windows.flight_data);
             f("window.map", v.windows.map);
+            f("window.aircraft_3d", v.windows.aircraft_3d);
             f("window.terminal", v.windows.terminal);
             f("last_view", v.last_view);
             f("window.plan_map", v.plan_map);
@@ -311,6 +312,7 @@ namespace Settings {
             ImGui::Checkbox("Location", &v.windows.location);
             ImGui::Checkbox("Flight data", &v.windows.flight_data);
             ImGui::Checkbox("Map##flight", &v.windows.map);
+            ImGui::Checkbox("3D View", &v.windows.aircraft_3d);
             ImGui::Checkbox("Terminal##flight", &v.windows.terminal);
 
             Theme::Section("Flight layout");

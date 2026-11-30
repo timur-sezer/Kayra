@@ -17,6 +17,7 @@ The top bar has three tabs: **Flight**, **Mission Plan** and **Settings**. KAYRA
 - **Default layout:** attitude indicator, Battery and Location on the left; in the center the map, the Terminal below it, and altitude, compass, roll, airspeed and vertical speed gauges in a row at the bottom; Connection and Flight Data on the right. Health is closed by default and opens as a tab behind Connection from **Windows**.
 - **Six gauges:** airspeed, attitude (artificial horizon), altitude, roll, compass and vertical speed. Each dial fills its window, and the gauge images are size-corrected so dials in equal windows match.
 - **Map:** the vehicle, its flown trail, home, the mission and the next waypoint with distance and bearing. It is read-only (plan missions in the Mission Plan tab), with **Follow** and **Fit all**.
+- **3D View:** a 3D airplane that follows the vehicle's live roll, pitch and heading (smoothed). It flies under a sky with a horizon, over a ground grid that sits at the vehicle's height above takeoff and scrolls as it moves. Also shown: the airplane's shadow, an altitude line, compass letters, a propeller that spins with the throttle when armed, and a roll/pitch/heading/altitude readout. It is a tab next to Map. Put your own model in `assets/aircraft.obj` to replace the built-in one.
 - **Telemetry panels:**
   - **Connection:** connection URL, connect/disconnect, status, flight mode
   - **Health:** sensor calibration, position estimates, arming, RC link
@@ -46,6 +47,7 @@ Theme (KAYRA Dark, KAYRA Light, ImGui Dark, ImGui Classic), accent color, UI sca
 | --- | --- |
 | `main.cpp` | Creates the window and OpenGL context, sets up ImGui, runs the main loop |
 | `Windows/Main_Window.cpp/.h` | Top bar and tabs, dock layouts, gauge windows, telemetry windows, telemetry→gauge mapping |
+| `Windows/Aircraft_View.cpp/.h` | 3D View window: OpenGL scene in an off-screen framebuffer (4× MSAA) shown with `ImGui::Image`; OBJ loader and built-in airplane |
 | `Windows/Attitude_Indicator.cpp/.h` | Artificial horizon drawn with ImGui shapes (no images) |
 | `Windows/backend.cpp/.h` | MAVSDK connection, telemetry subscriptions, mission download/upload/clear; thread-safe values for the GUI |
 | `Windows/Mission_Plan.cpp/.h` | Mission Plan tab: Map, Node editor and Mission windows, plan editing |
@@ -286,6 +288,8 @@ When the simulator is running, connect KAYRA with `udpin://0.0.0.0:14540`.
 
 - **Terminal:** follows new output while scrolled to the bottom; scroll up to read, and it stops following until you scroll back down. It keeps the last 5,000 lines.
 - **Map:** shows the same mission as the Mission Plan tab but cannot edit it. Drag to pan, mouse wheel to zoom; **Follow** keeps the vehicle centered.
+- **3D View:** **Chase / Side / Front / Top** (top right) move the camera to a preset view. Left-drag orbits, the mouse wheel zooms, double-click goes back to Chase. Right-click for *Camera follows heading* (on by default: the camera turns with the airplane), *Show ground* and *Reset view*. Colors follow the light/dark theme.
+  - **Your own model:** export it as `assets/aircraft.obj` (Wavefront OBJ; only vertex positions and faces are used, so materials and textures are ignored). KAYRA centers it and scales it automatically, and the Terminal shows whether it was loaded. The model should face **forward along -Z with +Y up** (Blender: *Forward -Z, Up Y*, its default). If it points another way, change `kObjYawDeg` / `kObjPitchDeg` / `kObjRollDeg` at the top of `Windows/Aircraft_View.cpp`.
 - **Attitude test controls:** right-click the Attitude window to set pitch/roll by hand or toggle the demo motion. Live telemetry takes over automatically once connected.
 - **Gauge scales:**
   - Airspeed: 0–24 m/s

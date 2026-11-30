@@ -15,6 +15,7 @@ namespace Settings {
         bool air_speed = true, attitude = true, altitude = true, roll = true, compass = true, vertical_speed = true;
         bool connection = true, health = false, battery = true, location = true, flight_data = true;
         bool map = true;
+        bool aircraft_3d = true;  // "3D View": tab next to Map
         bool terminal = true;  // tab next to Flight Data
     };
 

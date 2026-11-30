@@ -1,6 +1,7 @@
 ﻿#include "Main_Window.h"
 #include "Widgets_Controls.h"
 #include "Attitude_Indicator.h"
+#include "Aircraft_View.h"
 #include "Mission_Plan.h"
 #include "Settings.h"
 #include "Terminal.h"
@@ -95,6 +96,7 @@ namespace MyWindow {
     void Shutdown()
     {
         MissionPlan::Shutdown();
+        AircraftView::Shutdown();
         for (GLuint* tex : all_textures) {
             if (*tex) {
                 glDeleteTextures(1, tex);
@@ -109,7 +111,7 @@ namespace MyWindow {
 
     // Builds the default Flight layout:
     //   +----------+-----------------------------------------+-------------+
-    //   | Attitude |                  Map                    | Connection  |
+    //   | Attitude |           Map  (3D View tab)            | Connection  |
     //   |          |                                         | (Health)    |
     //   +----------+-----------------------------------------+             |
     //   | Battery  |                Terminal                 +-------------+
@@ -151,6 +153,7 @@ namespace MyWindow {
         ImGui::DockBuilderDockWindow(AttitudeIndicator::kWindowTitle, attitude);
         ImGui::DockBuilderDockWindow(kBatteryTitle,                   battery);
         ImGui::DockBuilderDockWindow(kLocationTitle,                  location);
+        ImGui::DockBuilderDockWindow(AircraftView::kWindowTitle,      map);  // tab next to Map
         ImGui::DockBuilderDockWindow(MissionPlan::kFlightMapTitle,    map);
         ImGui::DockBuilderDockWindow(kAltitudeTitle,                  g[0]);
         ImGui::DockBuilderDockWindow(kCompassTitle,                   g[1]);
@@ -630,6 +633,7 @@ namespace MyWindow {
                 ImGui::MenuItem("Flight Data",    nullptr, &w.flight_data);
                 Theme::Section("Navigation");
                 ImGui::MenuItem("Map",            nullptr, &w.map);
+                ImGui::MenuItem("3D View",        nullptr, &w.aircraft_3d);
                 Theme::Section("Output");
                 ImGui::MenuItem("Terminal",       nullptr, &w.terminal);
                 ImGui::Separator();
@@ -795,6 +799,7 @@ namespace MyWindow {
         LocationWindow(&w.location);
         FlightDataWindow(&w.flight_data);
         MissionPlan::ShowFlightMap(&w.map);
+        AircraftView::ShowWindow(&w.aircraft_3d);
         Terminal::ShowWindow(Terminal::kFlightTitle, &w.terminal);
     }
 }

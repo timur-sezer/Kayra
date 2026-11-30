@@ -75,6 +75,7 @@ add_executable(KAYRA
         Map/TileManager.h
         Windows/Mission_Export.cpp
         Windows/Node_Editor_View.cpp
+        Windows/Aircraft_View.cpp
         Windows/Mission_Export.h
         Windows/File_Dialog.h
 )
